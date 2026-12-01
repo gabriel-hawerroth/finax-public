@@ -1,6 +1,6 @@
 # Testes e qualidade
 
-**1.286 testes automatizados**, executados por inteiro no CI e de novo no deploy. Não há
+**2.226 testes automatizados**, executados por inteiro no CI e de novo no deploy. Não há
 `-DskipTests` em nenhum caminho que chegue a produção.
 
 - [1. A pirâmide, na prática](#1-a-pirâmide-na-prática)
@@ -18,17 +18,18 @@
 
 | Camada | Testes | Infra |
 | --- | ---: | --- |
-| Unitários (domínio e casos de uso) | 408 | Nenhuma — JUnit puro |
-| Persistência | 182 | PostgreSQL 18 real via Testcontainers |
-| HTTP / caracterização | 642 | MockMvc + Testcontainers |
-| Arquitetura | 24 | ArchUnit |
-| **Total** | **1.286** | |
+| Unitários (domínio e casos de uso) | 758 | Nenhuma — JUnit puro |
+| Persistência | 318 | PostgreSQL 18 real via Testcontainers |
+| HTTP / caracterização | 1.105 | MockMvc + Testcontainers |
+| Integração de infraestrutura (RLS, DataSource, roteamento de tenant, guarda de backup) | 20 | PostgreSQL real, fora dos pacotes acima |
+| Arquitetura | 25 | ArchUnit |
+| **Total** | **2.226** | |
 
 Duas execuções, para dois propósitos:
 
 ```bash
-./mvnw test                            # completa: exige Docker — 73 s
-./mvnw test -DexcludedGroups=integration  # 432 testes, sem Spring nem PostgreSQL — 22 s
+./mvnw test                            # completa: exige Docker — cerca de 2 min de build
+./mvnw test -DexcludedGroups=integration  # 783 testes, sem Spring nem PostgreSQL — cerca de 9 s de teste
 ```
 
 A seleção rápida é feedback local. **Ela não substitui o gate**: CI e deploy rodam a suíte completa.
@@ -47,6 +48,7 @@ tempo em suíte grande: *"onde esse teste deveria morar?"*
 | JPQL, joins, constraints, deltas e persistência | PostgreSQL real, base de persistência do contexto |
 | Autenticação, propriedade na borda, validação e formato JSON | MockMvc, base de caracterização |
 | Commit, rollback real, concorrência ou `REQUIRES_NEW` | Integração com transação controlada explicitamente |
+| RLS, roteamento de DataSource, guarda de backup | Integração de infraestrutura, contra PostgreSQL real |
 | Dependências entre pacotes | ArchUnit |
 
 **Uma regra não exige a mesma matriz de cenários em todas as camadas.** Variações de fevereiro e ano
@@ -90,11 +92,12 @@ Nos testes HTTP, três convenções que evitam o teste tautológico:
 
 ## 4. ArchUnit: a arquitetura como teste
 
-24 testes verificam, a cada build, o que normalmente vive num diagrama desatualizado:
+25 testes verificam, a cada build, o que normalmente vive num diagrama desatualizado:
 
 - O domínio não importa Spring, JPA ou SDK externo.
 - `shared/` não depende de nenhum contexto (é kernel folha).
 - Contextos se falam por portas, não por repositório alheio.
+- Os listeners de ativação rodam na transação da ativação, e nenhum volta a ser `@Async` (ADR 0020).
 - As exceções conhecidas são **declaradas** — o acoplamento de leitura entre `reports` e a
   infraestrutura de `cashflow` está registrado na regra, o que impede que ele cresça em silêncio e,
   principalmente, impede que ele se expanda para escritas.
@@ -114,7 +117,7 @@ O problema: cada classe de teste que acrescentava um `@MockitoBean`, um `@Import
 propriedade criava uma **chave nova no cache de contexto do Spring** — ou seja, um contexto inteiro
 subindo de novo. E cada base de teste subia seu próprio container.
 
-O resultado da consolidação:
+O resultado da consolidação, medido em setembro de 2026 (a suíte cresceu desde então):
 
 | | Antes | Depois |
 | --- | ---: | ---: |
@@ -122,7 +125,7 @@ O resultado da consolidação:
 | Containers PostgreSQL | 7 | **1** |
 | Inicializações de MockMvc | 642 | **3** |
 | `./mvnw test` (local, mesma máquina) | 92 s | **73 s** |
-| Seleção rápida (432 testes) | indisponível por tag | **22 s** |
+| Seleção rápida (432 testes na época) | indisponível por tag | **22 s** |
 
 **Nenhum cenário de negócio foi removido** para obter essa redução.
 
@@ -173,20 +176,26 @@ flowchart LR
     RP --> R["Release PR mergeado"]
     R --> D["deploy-prod.yml<br/>mvn clean package"]
     D --> A["confere o artefato"]
-    A --> SSH["scp + restart pm2"]
+    A --> SSH["deploy por SSH + restart pm2"]
     SSH --> S["smoke test"]
 ```
 
 - **Trunk-based em `main`**, sem `develop`. Squash merge: o título do PR vira o commit e é a única
   entrada do changelog — por isso existe um workflow só para validá-lo.
-- **O deploy roda a suíte de novo, de propósito.** É redundante com o workflow de testes que dispara
-  no mesmo push, mas é a rede de segurança *deste* workflow: se um teste falhar, o `scp` e o restart
-  nunca acontecem.
-- **Smoke test** após o restart, contra um endpoint isento de rate limit (30 tentativas a cada 2 s).
+- **Os testes rodam uma vez por mudança**: no push só em `main` e em cada PR.
+- **O deploy roda a suíte de novo, de propósito.** É redundante com o workflow de testes, mas é a rede
+  de segurança *deste* workflow: se um teste falhar, o deploy e o restart nunca acontecem.
+- **O ambiente de produção vem de secrets do GitHub** (environment `production`) e é entregue à VM por
+  stdin do shell remoto, sem aparecer em arquivo nem no `ps`. Se faltar um secret obrigatório, o
+  deploy aborta antes de derrubar a aplicação.
+- **Smoke test** após o restart, contra um endpoint público leve (30 tentativas a cada 2 s).
   Ele confirma resposta HTTP — **não** exercita acesso ao banco nem integrações, e isso está escrito
   para ninguém confundir "smoke verde" com "deploy saudável".
 - **Deploy do frontend sem access key**: OIDC + `AssumeRoleWithWebIdentity`, com trust policy restrita
   ao repositório e ao environment.
+- **O frontend também tem CI**: `npm run style:check` (catraca de métricas de estilo), testes com
+  Vitest e o build de produção, com a execução anterior cancelada quando chega um commit novo. O
+  frontend tem 172 casos de teste em 14 arquivos.
 - **JaCoCo** gerado no CI; **SonarCloud** em Automatic Analysis.
 - `Testcontainers` exige Docker — disponível por padrão no runner `ubuntu-latest`.
 
