@@ -1,6 +1,6 @@
 # Decisões técnicas
 
-O backend mantém **19 ADRs** (Architecture Decision Records), incluindo uma revogada por outra. Este
+O backend mantém **25 ADRs** (Architecture Decision Records), incluindo uma revogada por outra. Este
 documento resume as que valem para quem está avaliando o projeto de fora — agrupadas por tema, não por
 número.
 
@@ -10,14 +10,15 @@ número.
 - [4. Compra parcelada: três decisões em sequência](#4-compra-parcelada-três-decisões-em-sequência)
 - [5. Dependências entre contextos](#5-dependências-entre-contextos)
 - [6. Critérios de simplicidade](#6-critérios-de-simplicidade)
-- [7. Índice completo](#7-índice-completo)
+- [7. Decisões de produto e de entrega de eventos](#7-decisões-de-produto-e-de-entrega-de-eventos)
+- [8. Índice completo](#8-índice-completo)
 
 ---
 
 ## 1. Migração para hexagonal, sem parar o produto
 
 O backend nasceu em 2023 como `controller → service → repository`. A migração para DDD + hexagonal
-aconteceu com o produto no ar, em oito fases, e as duas decisões que a tornaram viável foram estas:
+aconteceu com o produto já rodando em produção, em oito fases, e as duas decisões que a tornaram viável foram estas:
 
 ### Testcontainers para os testes de caracterização (ADR 0001)
 
@@ -73,7 +74,7 @@ O detalhe que mais diz sobre o projeto: esse comportamento estava **pinado por u
 `cancel_account_session_cookie_works_as_token`. Alguém tinha documentado a falha como comportamento
 conhecido antes de ter tempo de corrigi-la.
 
-Decisão: claim de propósito + TTL por propósito — sessão 24 h, ativação e cancelamento 1 h.
+Decisão: claim de propósito + TTL por propósito. Hoje o token de acesso dura 15 min (há um refresh token com rotação, que a ADR não cobre) e ativação e cancelamento duram 1 h.
 
 ### ADR 0014 — Cancelamento deixou de ser um GET
 
@@ -174,7 +175,7 @@ possa conhecer B.
 
 | ADR | Situação | Decisão |
 | --- | --- | --- |
-| **0008** | `identity` chamava `cashflow` diretamente para provisionar categorias padrão no cadastro | **Evento de domínio.** `identity` publica; `cashflow` escuta. A dependência inverte |
+| **0008** | `identity` chamava `cashflow` diretamente para provisionar categorias padrão no cadastro | **Evento de domínio.** `identity` publica; `cashflow` escuta. A dependência inverte. A parte que tornava os listeners assíncronos foi superada pela 0020 (§7) |
 | **0011** | `account` cria um lançamento de ajuste em `cashflow` ao ajustar saldo | **Porta de saída** (`BalanceAdjustmentPublisher`). A alternativa era mover o endpoint inteiro para `cashflow`, o que eliminaria o ciclo em vez de contê-lo — foi pesada e descartada por churn |
 | **0010** | `identity` deletava direto das tabelas dos outros contextos, com SQL nativo | **Portas de purge síncronas por contexto.** Um evento assíncrono foi considerado e rejeitado: tornaria o cancelamento parcialmente reversível em caso de falha de listener — inaceitável para operação irreversível |
 | **0005** | Três contextos usavam S3, mais uma rotina de backup | **Porta compartilhada de armazenamento.** Sem a convenção, cada contexto inventaria seu próprio wrapper, com configuração de credencial duplicada três vezes |
@@ -223,7 +224,56 @@ candidato não é autorização:
 
 ---
 
-## 7. Índice completo
+## 7. Decisões de produto e de entrega de eventos
+
+Seis ADRs recentes, da ativação de conta ao modelo de contas.
+
+### ADR 0020 — A ativação provisiona tudo na mesma transação
+
+A 0008 aceitou um listener assíncrono para criar as categorias padrão. No cadastro por Google o usuário
+entra já ativo, o frontend busca as categorias uma vez por sessão, e o listener ainda não tinha
+terminado: o app abria com "você não tem categorias". Pior, o listener rodava numa transação separada
+que podia começar antes do commit do usuário e falhava em silêncio.
+
+Decisão: o listener é **síncrono**. Ativação, categorias padrão e configurações são gravadas juntas
+ou nenhuma. Uma regra de ArchUnit impede a volta do `@Async`. O custo é um primeiro login mais lento
+por algumas dezenas de inserts, uma vez.
+
+### ADR 0021 — Instituição separada da hierarquia de contas
+
+Separa "onde o dinheiro está" (instituição) de "o que é parte de quê" (cofrinho dentro de conta). A
+instituição vira uma tabela com catálogo, e a agrupadora deixa de existir; a conta pode ter cofrinhos,
+até três níveis, garantido pelo servidor. A alternativa descartada era manter a agrupadora como
+"instituição", o que seria uma conta falsa com saldo zero e exigiria um terceiro nível na própria
+tabela de contas.
+
+### ADR 0022 — Atalhos de dinheiro são lançamentos comuns
+
+Guardar, resgatar, aplicar, registrar rendimento e pagar imposto no resgate criam exatamente os
+lançamentos que o usuário criaria à mão. Não há tipo novo, categoria de sistema nem id fixo. A
+consequência aceita é que, depois de gravado, não se distingue "aplicar" de uma transferência qualquer.
+
+### ADR 0023 — Lançamento fora do fluxo de caixa
+
+Um campo próprio diz se o lançamento entra nos totais do mês, separado do ajuste de saldo (corrigir
+um erro não é um movimento real) e do vínculo de reembolso.
+
+### ADR 0024 — Varredura para a exclusão e e-mail depois do commit
+
+Eventos de domínio só em memória perdiam trabalho num restart. A exclusão de cadastros não ativados
+deixou de ser um temporizador por usuário e virou uma varredura horária; os e-mails passaram a sair só
+depois do commit, para um rollback não mandar um token que nunca foi gravado. Um outbox durável foi
+implementado e removido antes do merge, porque a varredura resolvia o caso sem a complexidade. O prazo
+mais longo abriu um caminho para sequestrar o e-mail de outra pessoa cadastrando-o antes, e a mesma
+mudança o fechou.
+
+### ADR 0025 — Importação de extratos como contexto próprio
+
+Aceita como decisão de fronteira. Não há código.
+
+---
+
+## 8. Índice completo
 
 | # | Decisão | Status |
 | ---: | --- | --- |
@@ -234,7 +284,7 @@ candidato não é autorização:
 | 0005 | Porta compartilhada de armazenamento de arquivos | Aceita |
 | 0006 | `Invoice` como objeto de valor calculado | **Supersedida pela 0016** |
 | 0007 | Portas de `credit-card` para contextos externos | Aceita — concluída |
-| 0008 | Inversão `identity → cashflow` via evento de domínio | Aceita |
+| 0008 | Inversão `identity → cashflow` via evento de domínio | Aceita — listeners assíncronos superados pela 0020 |
 | 0009 | Transição do trigger de saldo para o domínio | Aceita |
 | 0010 | Cancelamento de conta via portas de purge síncronas | Aceita |
 | 0011 | Porta de ajuste de saldo de `account` para `cashflow` | Aceita |
@@ -246,5 +296,11 @@ candidato não é autorização:
 | 0017 | A data da compra pertence à série | Aceita |
 | 0018 | A unidade de edição da compra parcelada é a compra | Aceita |
 | 0019 | O servidor decide o que a fatura permite | Aceita |
+| 0020 | A ativação provisiona tudo na mesma transação | Aceita |
+| 0021 | Instituição separada da hierarquia de contas | Aceita |
+| 0022 | Atalhos de dinheiro são lançamentos comuns | Aceita |
+| 0023 | Lançamento fora do fluxo de caixa | Aceita |
+| 0024 | Entrega de eventos: varredura para a exclusão e envio de e-mail depois do commit | Aceita |
+| 0025 | A importação de extratos é um contexto próprio | Aceita |
 
 > As ADRs completas vivem no repositório privado do backend. O que está aqui é o resumo público.

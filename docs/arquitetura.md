@@ -1,7 +1,7 @@
 # Arquitetura
 
 Como uma requisição atravessa o Finax, do DNS ao byte servido — e como o backend está organizado
-por dentro. Estado do sistema em setembro de 2026.
+por dentro. Estado do sistema em novembro de 2026 (backend 2.30.1, frontend 1.34.1).
 
 - [1. Visão de produção](#1-visão-de-produção)
 - [2. Resolução de nomes e borda](#2-resolução-de-nomes-e-borda)
@@ -42,7 +42,8 @@ flowchart TB
     subgraph terceiros["Terceiros contatados pelo navegador"]
         GSI["accounts.google.com<br/>Google Identity Services"]
         GF["fonts.googleapis.com"]
-        SEN["Sentry<br/>erros + session replay (10%)"]
+        SEN["Sentry<br/>erros, session replay e tracing"]
+        PH["PostHog (UE)<br/>via /ingest, no mesmo domínio"]
     end
 
     C -. "1 · resolve os nomes" .-> R53
@@ -53,14 +54,14 @@ flowchart TB
     C -- "6 · popup de login" --> GSI
     C --> GF
     C --> SEN
+    C -- "7 · eventos, pelo CloudFront" --> PH
 ```
 
 **A API não passa pelo CloudFront.** Ela tem nome próprio, certificado próprio e resolve direto para
 a VM. A migração do frontend para S3 + CloudFront trocou apenas quem serve os arquivos estáticos.
 
-Consequência prática boa: o nginx recebe a **conexão do cliente real**, então o IP de origem é
-confiável sem depender de header enviado pelo cliente. Consequência ruim: nada absorve tráfego
-volumétrico antes da VM.
+Consequência prática: o nginx recebe a **conexão do cliente real**, então o IP de origem é confiável
+sem depender de header enviado pelo cliente.
 
 ---
 
@@ -117,9 +118,6 @@ sequenceDiagram
 
 - **O bucket é privado e não tem `s3:ListBucket`.** Por isso chave inexistente devolve 403 e não 404 —
   as duas são convertidas em 200 com o shell.
-- **A conversão de erro cega o `4xxErrorRate`.** Um origin quebrado — bucket vazio, OAC ou bucket
-  policy removidos — serviria o shell para tudo com o painel verde. Sobram o `5xxErrorRate` e o smoke
-  test do deploy como detecção real.
 
 ---
 
@@ -161,7 +159,7 @@ hexagonal dentro de cada um.
 | Contexto      | Responsabilidade                                                 |
 | ------------- | ---------------------------------------------------------------- |
 | `cashflow`    | Lançamentos, séries, categorias, transferências e fluxo de caixa |
-| `account`     | Contas, hierarquia, visibilidade e ajuste de saldo               |
+| `account`     | Instituições, contas, cofrinhos, visibilidade e ajuste de saldo  |
 | `credit_card` | Cartões, períodos de fatura, pagamentos e limite disponível      |
 | `identity`    | Cadastro, autenticação, perfil, recuperação e cancelamento       |
 | `reports`     | Consultas e agregações do dashboard e relatórios                 |
@@ -177,7 +175,7 @@ hexagonal dentro de cada um.
   infrastructure/adapters/     integração com outros contextos
 ```
 
-Regras estruturais, verificadas por **24 testes de ArchUnit**:
+Regras estruturais, verificadas por **25 testes de ArchUnit**:
 
 - O domínio não depende de Spring, JPA ou SDKs externos.
 - A aplicação usa portas; adapters implementam o acesso concreto.
@@ -206,11 +204,14 @@ flowchart LR
     URF --> CT["Controller"] --> UC["UseCase"]
 ```
 
-- **JWT de sessão em cookie `token`**: HttpOnly, `SameSite=Strict`, `Secure` em produção.
+- **Dois cookies**: `token` (JWT de acesso, 15 min, preso a uma sessão) e `refresh_token` (opaco,
+  restrito ao caminho `/auth`), ambos HttpOnly, `SameSite=Strict` e `Secure` em produção.
+- **Sessões**: `POST /auth/refresh` renova com rotação do refresh token, `POST /auth/logout` encerra, e
+  `/auth/sessions` lista os dispositivos conectados e permite desconectar um ou todos os outros.
 - **Endpoints públicos:** `/auth/**` e `/login/**`, exceto o envio do e-mail de cancelamento, que exige
   sessão. Os demais endpoints de negócio exigem autenticação.
 - **Token inválido segue como requisição anônima**; endpoints protegidos respondem 401.
-- **O propósito do JWT é validado**: sessão de 24 h; ativação e cancelamento de 1 h. Um token de
+- **O propósito do JWT é validado**: acesso de 15 min; ativação e cancelamento de 1 h. Um token de
   ativação não serve como sessão.
 - **Recuperação de senha não usa JWT**: token opaco de 32 bytes de `SecureRandom`, hash no banco,
   TTL de 20 min, consumo único.
@@ -225,7 +226,7 @@ em memória.
 
 ## 7. Persistência e transações
 
-PostgreSQL 18, schema versionado por Flyway (**51 migrações**), `ddl-auto=none` e `open-in-view=false`.
+PostgreSQL 18, schema versionado por Flyway (**75 migrações SQL**, mais 6 em Java), `ddl-auto=none` e `open-in-view=false`.
 As transações de negócio ficam nos casos de uso; leituras usam `readOnly` quando apropriado.
 
 - **Dois pools Hikari**: o principal com 8 conexões usando a role de aplicação; o de sistema com 2,
@@ -244,9 +245,9 @@ As transações de negócio ficam nos casos de uso; leituras usam `readOnly` qua
 
 ## 8. Isolamento por usuário (RLS)
 
-As **12 tabelas de dados de usuário** têm `user_id NOT NULL` e policies de leitura e escrita baseadas
+As **14 tabelas de dados de usuário** têm `user_id NOT NULL` e policies de leitura e escrita baseadas
 na variável de sessão `finax.user_id`. Sem usuário definido, a role de aplicação não vê linhas nem
-insere dados nessas tabelas. As **16 FKs compostas `(id, user_id)`** impedem vínculos entre usuários
+insere dados nessas tabelas. As **17 FKs compostas `(id, user_id)`** impedem vínculos entre usuários
 diferentes.
 
 Como o tenant chega à conexão:
@@ -299,7 +300,7 @@ ou outra estrutura de persistência.
 | Serviço         | Uso                                                                        |
 | --------------- | -------------------------------------------------------------------------- |
 | AWS S3          | Fotos de perfil, anexos de lançamento, comprovantes de pagamento e backups |
-| AWS SES         | E-mails transacionais (ativação, recuperação, cancelamento)                |
+| AWS SES         | E-mails transacionais (ativação, recuperação, cancelamento) e de ciclo de vida (boas-vindas, primeiros passos, volta) com descadastro em um clique |
 | Hunter.io       | Verificação de entregabilidade do e-mail no cadastro                       |
 | Google Identity | Validação do ID token no login social                                      |
 
@@ -310,12 +311,19 @@ tratado como entregável e o cadastro segue. Isso dá de graça o comportamento 
 custo — ao estourar o limite diário de verificações, **pula a verificação** em vez de recusar o
 cadastro. Teto de custo nunca vira indisponibilidade de produto.
 
-Eventos Spring e tarefas agendadas rodam no processo. Tarefas futuras em memória não sobrevivem a
-restart. O cancelamento de conta chama portas de _purge_ síncronas por contexto, dentro da transação,
-antes de excluir o usuário.
+Eventos Spring e tarefas agendadas rodam no processo. Retentativas em memória não sobrevivem a
+restart, por isso o que não pode se perder virou varredura: a exclusão de cadastros não verificados
+(mais de 7 dias) é uma varredura horária, e não mais um temporizador por usuário (ADR 0024). Os
+e-mails só saem **depois do commit**, e o evento de ativação é **síncrono**, dentro da transação que
+ativa o usuário (ADR 0020).
 
-`Schedule` reúne limpeza de cache, manutenção do banco, backup, expurgo da quota de e-mail e inspeção
-de objetos S3 órfãos. A inspeção **registra candidatos e não os remove automaticamente**.
+O cancelamento de conta chama portas de _purge_ síncronas por contexto, dentro da transação, antes de
+excluir o usuário. Os arquivos do usuário no S3 (foto, comprovantes) são apagados logo depois do
+commit; uma falha no S3 não desfaz o cancelamento, e a inspeção periódica de órfãos é a rede.
+
+`Schedule` reúne limpeza de cache, manutenção do banco, backup, expurgo da quota de e-mail, varredura
+de cadastros não verificados, limpeza de sessões inativas, e-mails de ciclo de vida e inspeção de
+objetos S3 órfãos. A inspeção **registra candidatos e não os remove automaticamente**.
 
 ---
 
@@ -323,37 +331,43 @@ de objetos S3 órfãos. A inspeção **registra candidatos e não os remove auto
 
 O sistema é um processo único numa VM de 2 cores compartilhados entre nginx, JVM e Postgres. A
 pergunta que a observabilidade precisa responder, portanto, não é "qual serviço está lento" — é
-**"quem está com a CPU agora"**. Daí a divisão em três dashboards, e não um painel único.
+**"quem está com a CPU agora"**. Daí um painel geral para o dia a dia e telas de investigação
+separadas para JVM, PostgreSQL e VM.
 
 ```mermaid
 flowchart LR
     subgraph vm["VM de produção"]
         ACT["API · Actuator + Micrometer<br/>127.0.0.1:8081"]
+        OTL["API · OpenTelemetry<br/>OTLP em 127.0.0.1"]
         PGE["postgres_exporter"]
         NDE["node_exporter"]
         JFR["JDK Flight Recorder"]
-        LOG["RequestLoggingFilter → pm2"]
+        LOG["Logs JSON (ECS) → pm2"]
         AG["Grafana Alloy"]
     end
     ACT --> AG
+    OTL --> AG
+    LOG --> AG
     PGE --> AG
     NDE --> AG
-    AG -- "remote write" --> GC["Grafana Cloud"]
+    AG -- "métricas · traces · logs" --> GC["Grafana Cloud<br/>Prometheus · Tempo · Loki"]
     B["Navegador"] --> SEN["Sentry"]
+    B -- "/ingest" --> PH["PostHog"]
 ```
 
 ### Métricas: Grafana Cloud + Alloy
 
-Um agente **Grafana Alloy** roda na VM, faz o scrape local dos três alvos e envia por *remote write*
-para o **Grafana Cloud**. Duas razões para a coleta ser hospedada fora:
+Um agente **Grafana Alloy** roda na VM, faz o scrape local (a cada 60 s) e envia tudo para o
+**Grafana Cloud**. Duas razões para a coleta ser hospedada fora:
 
 - **Um dashboard no mesmo host que ele monitora cai junto com o host** — e é exatamente nesse momento
   que ele é necessário.
 - Prometheus, TSDB e Grafana rodando localmente disputariam os mesmos 2 cores que o produto usa. A
   medição não pode ser parte do problema medido.
 
-| Dashboard | Fonte | O que ele responde |
+| Painel | Fonte | O que ele responde |
 | --- | --- | --- |
+| **Finax — Visão geral** | Métricas HTTP, de negócio, backup e e-mail | Tráfego, erros e latência por endpoint, uso (login, cadastro, escritas), backup e e-mails, e contagens agregadas de usuários e lançamentos |
 | **JVM** | Actuator + Micrometer | Heap e uso por geração, pausas e frequência de GC, threads, e **conexões ocupadas do pool Hikari** — com teto de 8, esse é o gráfico que antecipa saturação |
 | **PostgreSQL** | `postgres_exporter` | Conexões ativas, transações por segundo, cache hit ratio, locks e espera, crescimento de tabela |
 | **VM** | `node_exporter` | CPU dos 2 cores compartilhados, memória e swap, disco e rede |
@@ -361,6 +375,22 @@ para o **Grafana Cloud**. Duas razões para a coleta ser hospedada fora:
 O Actuator expõe apenas `health` e `prometheus`, e fica ligado a **`127.0.0.1:8081`** — não a
 `0.0.0.0`. Métrica de JVM não é dado público: `/prometheus` aberto na internet entrega heap, pool,
 rotas e versão para quem perguntar.
+
+As **métricas de negócio** (usuários ativados, cadastros, lançamentos, retenção) vêm de uma função SQL
+`SECURITY DEFINER` que devolve só agregados, lida por uma role própria que o `postgres_exporter` usa.
+A role enxerga totais de todos os usuários de propósito, mas nunca uma linha individual. Há também
+contadores de backup e de e-mail por resultado.
+
+O plano gratuito do Grafana Cloud limita o número de séries, e o histograma HTTP completo estourava
+esse limite. A latência usa **buckets fixos** (13 séries por combinação de endpoint e status, contra
+72), mantendo um bucket no limite do alerta de p95.
+
+### Traces
+
+O backend usa OpenTelemetry (`spring-boot-starter-opentelemetry`) e exporta por OTLP para o Alloy
+local, que envia ao **Tempo**. A amostragem no backend é de 100%, porque o volume é baixo. O frontend
+(Sentry com tracing) manda o `traceparent` nas chamadas à API, e o CORS libera os headers de trace, então
+a tela lenta e a requisição que a causou aparecem no mesmo trace.
 
 ### JFR
 
@@ -371,10 +401,11 @@ de GC, alocação por classe, contenção de lock, hot methods), e o critério p
 
 ### Log
 
-O `RequestLoggingFilter` emite uma linha por requisição (`método path — user — status — ms`), lida
-por `pm2 logs`. As decisões do rate limiter saem com campos fixos — `rule`, `key`, `path`, `outcome` —
-e isso é deliberado: **log estruturado e grepável vira métrica sem reescrita** quando for promovido a
-contador no Micrometer (`finax_rate_limit_decisions_total{rule, outcome}` é o formato natural).
+Em produção os logs saem em **JSON (formato ECS)** com `traceId`, lidos pelo Alloy a partir dos
+arquivos do pm2 e enviados ao **Loki**. O log de requisição grava o id do usuário, nunca o e-mail, e o
+scrape do Actuator não é logado. As decisões do rate limiter saem com campos fixos — `rule`, `key`,
+`path`, `outcome` — e isso é deliberado: **log estruturado e grepável vira métrica sem reescrita**
+quando for promovido a contador.
 
 Uma assimetria que vale registrar: o filtro de rate limit por usuário roda **dentro** da cadeia de
 segurança, então o `RequestLoggingFilter` já registra os `429` dele de graça. O filtro por IP roda
@@ -382,7 +413,7 @@ fora dessa cadeia e por isso loga a própria decisão — senão os bloqueios p�
 
 ### Sentry, no frontend
 
-Erros de cliente e *session replay*, com amostragem de 10% das sessões e 100% das que tiveram erro.
+Erros de cliente, *session replay* (10% das sessões e 100% das que tiveram erro) e tracing (20%).
 O trabalho relevante aqui não foi instalar, foi tornar seguro:
 
 - **Os tokens de link viajam na query string** (`?rt=` na recuperação de senha, `?t=` no cancelamento
@@ -399,16 +430,18 @@ O trabalho relevante aqui não foi instalar, foi tornar seguro:
 - **Falhas esperadas não viram ruído.** Erros de autenticação e `429` são marcados para não subir —
   uma onda de `429` durante um ataque viraria tempestade de alerta na pior hora possível.
 
-### O que ainda não existe
+### PostHog
 
-**Não há alerta.** Os três dashboards servem para investigar, não para avisar — respondem bem quando
-alguém já está olhando. Os dois primeiros alertas que valem a pena já estão identificados, e nenhum é
-métrica de infraestrutura: **disjuntor global de cadastro disparado** e **taxa global de falhas de
-login acima do normal**. Os dois significam "alguém está atacando agora".
+Análise de produto com o PostHog (servidor na UE), só com **eventos explícitos**: sem autocapture, sem
+gravação de sessão, usuário identificado apenas pelo id numérico, e um filtro corta query string e
+hash antes do envio (os links de recuperação e cancelamento levam token). As chamadas passam por um
+proxy no mesmo domínio, `/ingest`, configurado como behaviors do CloudFront, e com `ngsw-bypass` para
+o service worker do Angular não converter uma falha de rede em um 504 falso.
 
-Também vale repetir o limite registrado na §3: a conversão de 403 em 200 no CloudFront cega o
-`4xxErrorRate` da distribuição. Para o frontend, a detecção real de origin quebrado são o
-`5xxErrorRate` e o smoke test do deploy.
+### Alertas
+
+Há **6 alertas** no Grafana: API fora do ar, taxa de erros 5xx, latência p95 alta, backup diário não
+executado, pool de conexões esgotado e disco da VM quase cheio.
 
 ---
 
@@ -422,9 +455,9 @@ sem hidratação.
 | Estado                  | Todo estado ligado ao template é Signal. `computed()` para derivação; atualização de array sempre com spread |
 | HTTP                    | Serviços devolvem `Promise<T>` via `lastValueFrom()`; `Observable` não vaza para o consumidor                |
 | Comunicação entre telas | Event bus RxJS em `core/events` (`releaseChangedEvent`, `accountChangedEvent`, …)                            |
-| Autenticação            | Cookie com `withCredentials: true`. 401 → logout; 403/500 → snackbar                                         |
-| Tema                    | ~35 signals mapeados para CSS custom properties via `effect()`, claro e escuro. Nenhuma cor hardcoded        |
-| i18n                    | `@ngx-translate`, 586 chaves × pt-BR, en-US, es-CO, de-DE. Nenhuma string literal em tela                    |
+| Autenticação            | Cookie com `withCredentials: true`. O cliente renova a sessão antes de disparar requisições com o token vencido; 401 → renova e reenvia, ou logout; 403/500 → snackbar |
+| Tema                    | Signals mapeados para CSS custom properties via `effect()`: claro, escuro ou o do sistema, guardado no cliente. Nenhuma cor hardcoded |
+| i18n                    | `@ngx-translate`, 1.194 chaves × pt-BR, en-US, es-CO, de-DE. Nenhuma string literal em tela                  |
 | Formato                 | `1.234,56` via `ngx-currency-v2`; datas DD/MM/YYYY; precisão decimal financeira sempre 2                     |
 | PWA                     | Service worker com `ngsw.json` revalidado a cada 5 min                                                       |
 
@@ -439,6 +472,11 @@ primária.** Tudo o mais que se pode fazer com a entidade vive na sua folha de d
 feature nova não tem onde ir, a resposta é a folha de detalhes — nunca outro botão no cabeçalho.
 Não existe menu _kebab_ neste app, de propósito.
 
+O design system também é **vivo**: uma página interna (`/design-system`) mostra os componentes
+canônicos em uso, e o CI mede métricas de estilo (`!important`, `::ng-deep`, cores literais,
+overrides do Material) com uma catraca que não deixa o número subir. Um harness de captura visual com
+a API mockada gera as telas de forma determinística.
+
 ---
 
 ## 13. O que não existe
@@ -451,5 +489,4 @@ Registrado porque são suposições comuns que levariam a decisões erradas:
   principal autorizado é o CloudFront, restrito ao ARN desta distribuição.
 - **Nenhum HTML por rota.** SEO e preview de link saem todos do mesmo `index.html`.
 - **Sem Swagger/OpenAPI.** Controllers e testes HTTP registram o contrato atual.
-- **Sem refresh token, broker de mensagens ou cache distribuído.**
-- **Perfis de acesso existem**, mas não formam uma política geral de autorização por papel no backend.
+- **Sem broker de mensagens nem cache distribuído.**

@@ -5,7 +5,7 @@ pessoais (PFM). Esta parte importa tanto quanto a arquitetura: quase toda decis�
 outros documentos foi tomada para sustentar uma escolha de produto específica.
 
 - [1. A tese: plataforma, não app de anotar gastos](#1-a-tese-plataforma-não-app-de-anotar-gastos)
-- [2. As etapas do caminho](#2-as-etapas-do-caminho)
+- [2. Próximas etapas](#2-próximas-etapas)
 - [3. O alicerce: por que começou pelo cartão](#3-o-alicerce-por-que-começou-pelo-cartão)
 - [4. O domínio, em regras](#4-o-domínio-em-regras)
 - [5. O mercado brasileiro](#5-o-mercado-brasileiro)
@@ -26,7 +26,8 @@ responde a pergunta que o usuário realmente tem: *posso gastar isso? o que vem 
 saio daqui?*
 
 Chegar lá exige várias entregas grandes, e nenhuma delas é pequena o suficiente para caber numa
-sprint. O que está descrito na §2 é o caminho, não uma lista de desejos.
+sprint. O que está descrito na §2 é o caminho, não uma lista de desejos — e **nada dele está no ar
+hoje**: o Finax ainda não foi lançado oficialmente, e hoje os lançamentos são registrados à mão.
 
 O critério que decide o ritmo é um só, e ele é a decisão de produto mais importante do projeto:
 
@@ -40,22 +41,26 @@ a concorrência. Em troca, cada peça que existe é confiável — e num app de 
 
 ---
 
-## 2. As etapas do caminho
+## 2. Próximas etapas
 
-Cada uma destas é uma frente de trabalho própria, com problema difícil no meio. Nenhuma é "integrar
-uma API e pronto".
+Estas são as frentes planejadas. **Nenhuma está pronta**, e não há datas: prometer prazo que pode
+mudar não ajuda ninguém. Cada uma é uma frente de trabalho própria, com problema difícil no meio.
+Nenhuma é "integrar uma API e pronto".
 
 | Etapa | O problema real que ela precisa resolver |
 | --- | --- |
-| **Motor de categorização inteligente** | A categorização automática ruim é a reclamação nº 2 da categoria (§6). No Brasil ela é mais difícil do que lá fora: **Pix é meio de pagamento, não categoria**, então o descritor da transação frequentemente não diz nada. Um motor que erra vira trabalho manual — ou seja, vira o problema que ele deveria eliminar |
+| **Importação de extratos** | Trazer o arquivo do banco sem duplicar lançamentos e sem contar pagamento de fatura como gasto. É o primeiro passo para tirar o atrito da entrada manual |
+| **Motor de categorização e Pendências** | A categorização automática ruim é a reclamação nº 2 da categoria (§6). No Brasil ela é mais difícil do que lá fora: **Pix é meio de pagamento, não categoria**, então o descritor da transação frequentemente não diz nada. O que o motor não resolve sozinho vai para uma lista curta de pendências, e a resolução dela ensina o motor. Um motor que erra vira trabalho manual — ou seja, vira o problema que ele deveria eliminar |
+| **Cadastro de pessoas e empresas** | Saber "para quem" ou "de quem" é cada lançamento, antes da categorização, que depende disso para acertar |
 | **Open Finance** | A infraestrutura existe e é a maior do mundo, mas plugar não basta: só ~27% dos brasileiros se sentem motivados a compartilhar dados. A entrega precisa dar valor tangível **imediato** na primeira tela depois da conexão, senão o usuário conecta uma vez e não volta. Some-se a isso a reconciliação de transferências entre contas próprias, que infla gasto e receita se for feita de forma ingênua |
-| **IA embarcada de qualidade** | O erro padrão é colar um chatbot na lateral da tela. A ambição aqui é o oposto: **IA que aparece no momento da decisão**, dentro do fluxo, com acesso ao contexto financeiro real do usuário — e que fica quieta quando não tem nada útil a dizer |
-| **Previsão de futuro completa** | Hoje o produto já projeta o comprometido (parcelas, recorrências, faturas). Completo significa incorporar renda variável, sazonalidade e risco de estouro — e responder "posso gastar isso?" com um número em que dá para confiar |
+| **Previsão e alertas** | Hoje o produto já projeta o comprometido (parcelas, recorrências, faturas). O próximo passo é avisar antes de o problema acontecer — por exemplo, "seu saldo fica negativo no dia 23" — e responder "posso gastar isso?" com um número em que dá para confiar |
+| **Leitura por IA** | Ainda é uma hipótese, não uma decisão. O erro padrão é colar um chatbot na lateral da tela; se entrar, tem de ser IA que aparece no momento da decisão, dentro do fluxo, e que fica quieta quando não tem nada útil a dizer |
 | **Gerenciamento de dívidas** | Um nicho grande e mal atendido: os apps de PFM assumem usuário com saldo positivo. Num país com endividamento familiar recorde e rotativo de cartão em ~428% ao ano, "como eu saio daqui" é uma pergunta mais urgente que "quanto gastei com delivery" |
 | **Visão de família** | Casal e família são hoje resolvidos mostrando o celular um para o outro. Fazer direito exige modelo de compartilhamento com permissão granular — o que é diferente de simplesmente somar dois usuários na mesma conta |
 
 A ordem não é rígida, e a dependência entre elas é real: categorização confiável é pré-requisito de
-IA útil, e Open Finance é o que tira o atrito manual que mata a retenção.
+qualquer IA útil, e importar extratos e Open Finance são o que tiram o atrito manual que mata a
+retenção. O estorno e o crédito na fatura, já entregues, eram pré-requisito da importação.
 
 ---
 
@@ -73,7 +78,7 @@ parcial.
 O cartão é a dívida citada por **85% das famílias endividadas** (Peic/CNC), num país cujo endividamento
 familiar bateu **80,2% em fevereiro de 2026** — o maior nível da série iniciada em 2010.
 
-Ou seja: **as etapas da §2 dependem disso estar certo.** Uma IA que opina sobre o dinheiro do usuário,
+Ou seja: **as próximas etapas (§2) dependem disso estar certo.** Uma IA que opina sobre o dinheiro do usuário,
 uma projeção de saldo e um plano de saída de dívida não valem nada se a fatura embaixo estiver errada
 — eles só propagam o erro com mais confiança. É por isso que a base veio primeiro, e é por isso que
 ela recebeu o tratamento descrito na §4.
@@ -97,13 +102,29 @@ O que o sistema faz, dito como as regras que ele garante.
   o pagamento da fatura — senão a despesa contaria duas vezes.
 - Ajuste de saldo corrige a diferença entre o saldo real e o registrado, e **não entra nos relatórios
   como renda ou gasto de verdade** — senão todo acerto de conta viraria uma receita fantasma.
+- **Um lançamento pode ficar fora do fluxo de caixa.** Ele continua mexendo no saldo da conta, mas não
+  entra nos totais do mês. É um campo à parte do ajuste de saldo (corrigir um erro não é um movimento
+  real) e do reembolso.
+- **Reembolso é uma receita ligada à despesa original**: herda a categoria dela, a soma dos reembolsos
+  nunca passa do valor da despesa, e uma despesa com reembolso não é excluída nem baixada abaixo do
+  reembolsado.
 
 ### Contas
 
-- Hierarquia de conta principal, subcontas e agrupadora.
+- **Instituição > conta > cofrinho**, no máximo três níveis, garantido pelo servidor. A instituição
+  vem de um catálogo (com logo e cor) ou é "Outra", com nome livre, e não é uma conta falsa com saldo
+  zero. Cada conta tem o próprio tipo — corrente, poupança, investimentos, benefício ou dinheiro em
+  espécie — e entra no grupo do saldo geral por ele.
+- **Cofrinho** é uma conta filha de uma corrente ou poupança, com finalidade e meta. Guardar dinheiro
+  nele é uma transferência comum; arquivar um cofrinho com saldo devolve o valor à conta.
+- **Atalhos de investir, resgatar e rendimento são lançamentos comuns**, os mesmos que o usuário
+  criaria à mão (transferência, receita, despesa). Não existe tipo novo de lançamento, e o app só
+  sugere a categoria. O resgate com IR ou IOF cria a transferência e a despesa juntas, numa transação.
+- **O cadastro de conta e de cartão é guiado**: toda conta tem tipo e nome *ou* instituição, e o
+  servidor calcula o nome de exibição. Uma conta nova com histórico retroativo pode ter o saldo inicial
+  corrigido sem criar lançamento, por um período curto após a criação.
 - **"Entra no saldo geral" e "aparece no fluxo de caixa" são escolhas independentes:** uma conta pode
-  compor o patrimônio sem poluir a tela do dia a dia.
-- Editar essas escolhas numa agrupadora **propaga** às subcontas; inativar uma conta inclui as suas.
+  compor o patrimônio sem poluir a tela do dia a dia. Contas de benefício aparecem fora do saldo geral.
 - Excluir conta com vínculos é rejeitado — não há exclusão que apaga histórico em silêncio.
 
 ### Séries: recorrência e parcelamento
@@ -142,14 +163,38 @@ O que essas três linhas resolvem:
   não recusa automática — o usuário decide, informado.
 - Correções manuais de data viram **pinos**, respeitados enquanto preservarem a continuidade dos
   ciclos.
+- **Estorno e crédito entram como receita do cartão**: abatem a fatura em que caem, devolvem limite e
+  herdam a categoria da compra. O estorno pode ser parcial, mas estornos e reembolsos somados não
+  passam do valor da compra. Um crédito maior que a fatura vira **saldo negativo** que as próximas
+  compras consomem.
+- Corrigir o cadastro do cartão depois de fatura fechada pergunta se vale a partir da próxima fatura
+  ou se é correção do cadastro inteiro; se algum pagamento mudaria, o servidor recusa tudo.
 - Alterar lançamento efetivado que afeta fatura **já quitada** passa por um guard e pode exigir
   confirmação explícita. O servidor decide o que a fatura permite.
 
 ### Relatórios
 
 Dashboard e relatórios por categoria, subcategoria e conta, com intervalos de 30 dias, 12 meses,
-mensal, anual e custom. O contexto de relatórios **não tem tabela própria** — só leituras e
-agregações.
+mensal, anual e custom. O relatório por conta usa a cor da instituição.
+
+O relatório de **evolução do saldo** reconstrói o saldo do atual para trás, a partir dos movimentos
+realizados, em vez de guardar fotografias diárias. A conciliação fecha por construção: saldo de
+abertura + receitas − despesas − pagamentos de fatura ± outros movimentos = saldo de fechamento. Ele
+aceita várias contas ou instituições de uma vez, mostra a composição (disponível, em cofrinhos,
+investimentos), compara com o período anterior e projeta o **saldo previsto de 12 meses**, com os
+lançamentos pendentes e as faturas não quitadas, cada um no dia em que vence. Os movimentos previstos
+podem ser abertos linha a linha. O servidor decide e devolve o tipo de cada linha; a tela só mostra.
+
+O contexto de relatórios **não tem tabela própria** — só leituras e agregações.
+
+### Primeiros passos
+
+O app não deixa o usuário novo num beco sem saída: um card na home guia a criação da primeira conta,
+do primeiro lançamento e, opcionalmente, de um cartão, e as telas vazias explicam o que vai aparecer.
+O servidor diz quais passos estão feitos. E-mails de ciclo de vida (boas-vindas, primeiros passos,
+volta) saem uma vez por conta, sempre com descadastro em um clique, que só desliga o e-mail e só
+descadastra no clique do usuário — scanners de e-mail abrem links, então o simples acesso à página
+não faz nada.
 
 ---
 
@@ -220,13 +265,14 @@ honesto:
 
 | Frente | Estado |
 | --- | --- |
-| **Open Finance** | Não integrado. A infraestrutura brasileira está pronta; o bloqueio é custo de agregador e, principalmente, o desenho da primeira tela depois da conexão — sem valor imediato, o usuário conecta uma vez e não volta |
+| **Importação de extratos** | Não existe. Planejada como a próxima entrega |
 | **Categorização inteligente** | Não existe. Hoje a categoria é escolhida pelo usuário, com categorias padrão provisionadas no cadastro |
-| **IA embarcada** | Não existe. Depende de categorização confiável e de volume de dados para ser útil em vez de decorativa |
-| **Previsão completa** | Parcial. O comprometido futuro já é projetado (parcelas, recorrências, faturas); falta renda variável, sazonalidade e alerta de risco de estouro |
+| **Open Finance** | Não integrado. A infraestrutura brasileira está pronta; o que falta é o desenho da primeira tela depois da conexão — sem valor imediato, o usuário conecta uma vez e não volta |
+| **IA** | Não existe nenhum recurso de IA. Depende de categorização confiável e de volume de dados para ser útil em vez de decorativa |
+| **Previsão completa** | Parcial. O comprometido futuro já é projetado (parcelas, recorrências, faturas) e aparece como saldo previsto no relatório de evolução do saldo; faltam os avisos antes do problema acontecer |
 | **Gestão de dívidas** | Não existe como funcionalidade própria |
 | **Visão de família** | Não existe. Exige modelo de compartilhamento com permissão granular |
-| **Planos de acesso** | Os perfis existem no modelo de dados, mas hoje são conceito de produto, não política de autorização por papel no backend |
+| **Cobrança** | Não existe. O app é gratuito enquanto está em desenvolvimento, e não há planos de acesso |
 
 E o critério que mantém essa lista curta em vez de transformá-la num backlog infinito:
 

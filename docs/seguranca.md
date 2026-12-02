@@ -1,34 +1,49 @@
 # Segurança
 
-Autenticação, isolamento de dados e controle de abuso no Finax. Este documento descreve o que está
-**no ar**, e é explícito sobre o que não está coberto — um mecanismo de defesa documentado só pelas
-partes que funcionam é pior que nenhum, porque produz confiança falsa.
+Autenticação, isolamento de dados e controle de abuso no Finax. Este documento descreve o **desenho**
+dos mecanismos e o porquê de cada um, sem publicar a calibração fina: números de limite e pontos de
+ajuste ficam no repositório privado.
 
 - [1. Autenticação e sessão](#1-autenticação-e-sessão)
 - [2. Não virar oráculo de contas](#2-não-virar-oráculo-de-contas)
 - [3. Isolamento de dados: RLS](#3-isolamento-de-dados-rls)
 - [4. Rate limiting: por que existe](#4-rate-limiting-por-que-existe)
 - [5. As quatro camadas](#5-as-quatro-camadas)
-- [6. Os limites, por tier](#6-os-limites-por-tier)
+- [6. Os tiers de limite](#6-os-tiers-de-limite)
 - [7. A quota de e-mail persistida](#7-a-quota-de-e-mail-persistida)
 - [8. Armadilhas](#8-armadilhas)
 - [9. Operação](#9-operação)
-- [10. O que não está coberto](#10-o-que-não-está-coberto)
+- [10. Dados do usuário](#10-dados-do-usuário)
 
 ---
 
 ## 1. Autenticação e sessão
 
-- **JWT de sessão em cookie `token`**: `HttpOnly`, `SameSite=Strict`, `Secure` em produção. Não há
-  header `Authorization` e não há token em `localStorage`.
-- **Claim de propósito com TTL por propósito.** Sessão dura 24 h; ativação de conta e cancelamento
-  duram 1 h. Um token de ativação não é aceito como sessão, e vice-versa. Antes disso, um único tipo
-  de token servia para tudo — o que significa que um link de e-mail interceptado valia como sessão.
+- **Dois cookies**, ambos `HttpOnly`, `SameSite=Strict` e `Secure` em produção: `token` (JWT de
+  acesso) e `refresh_token` (opaco, restrito ao caminho `/auth`). Não há header `Authorization` e não
+  há token em `localStorage`; o cliente guarda ali apenas o horário da última renovação.
+- **Claim de propósito com TTL por propósito.** O token de acesso dura 15 min; ativação de conta e
+  cancelamento duram 1 h. Um token de ativação não é aceito como sessão, e vice-versa. Antes disso, um
+  único tipo de token servia para tudo — o que significa que um link de e-mail interceptado valia como
+  sessão.
+- **Sessão com refresh token e rotação.** O token de acesso é preso a uma sessão no servidor
+  (`user_session`). Cada renovação troca o refresh token; reusar um token já trocado revoga a sessão
+  inteira (há uma pequena janela de graça para duas requisições concorrentes não serem tratadas como
+  reuso). A sessão expira após 30 dias sem uso (24 h se o usuário não marcou "lembrar de mim") e tem
+  teto absoluto de 180 dias.
+- **Dispositivos conectados.** O usuário lista as sessões, desconecta uma específica ou todas as
+  outras, e a troca de senha revoga as demais. Sessões inativas são limpas todo dia.
+- **A senha não fica no cliente.** O "lembrar login" guarda só o e-mail.
 - **Login social**: Google Identity Services, com o ID token validado no backend.
 - **Política de senha** aplicada no cadastro e na troca.
 - **Cancelamento de conta** exige sessão para disparar o e-mail e confirmação por token de propósito
   próprio. O expurgo chama portas síncronas por contexto, dentro da transação, antes de excluir o
-  usuário — não há job assíncrono que possa falhar e deixar dados órfãos.
+  usuário — não há job assíncrono que possa falhar e deixar dados órfãos. Os arquivos do usuário no S3
+  (foto, comprovantes) são apagados logo depois do commit.
+- **Cadastro não vira sequestro de e-mail.** Cadastrar de novo um e-mail ainda não ativado substitui o
+  cadastro pendente, e o link de ativação só ativa o cadastro para o qual foi emitido (o token carrega
+  um claim derivado do hash da senha). A ativação via Google de uma conta local não verificada descarta
+  a senha local. Cadastros que ninguém ativou são removidos por uma varredura horária.
 
 ### Recuperação de senha não usa JWT
 
@@ -71,11 +86,11 @@ Duas camadas independentes:
 1. **Verificação de propriedade na aplicação**, obrigatória para toda referência vinda do cliente.
 2. **Row Level Security no PostgreSQL**, para o dia em que alguém esquecer a camada 1.
 
-- **12 tabelas** de dados de usuário com `user_id NOT NULL` e policies de leitura e escrita baseadas
+- **14 tabelas** de dados de usuário com `user_id NOT NULL` e policies de leitura e escrita baseadas
   na variável de sessão `finax.user_id`.
 - Sem usuário definido, a role de aplicação **não vê linha e não insere**. O modo de falha é "não vê
   nada", não "vê tudo".
-- **16 FKs compostas `(id, user_id)`** tornam fisicamente impossível vincular o lançamento de um
+- **17 FKs compostas `(id, user_id)`** tornam fisicamente impossível vincular o lançamento de um
   usuário à conta de outro.
 - Dois pools: aplicação (8 conexões, role restrita) e sistema (2 conexões, owner). As policies **não**
   usam `FORCE ROW LEVEL SECURITY`, porque o owner precisa acessar todos os usuários para Flyway,
@@ -89,20 +104,18 @@ Detalhes de implementação em [arquitetura.md §8](arquitetura.md#8-isolamento-
 
 ## 4. Rate limiting: por que existe
 
-O produto está em produção com poucos usuários. **Não há problema de carga para resolver.** A
+O produto ainda não foi lançado e tem poucos usuários. **Não há problema de carga para resolver.** A
 motivação é outra, e são duas:
 
-1. **Segurança financeira e de reputação.** Quatro endpoints públicos disparam chamada a serviço
-   externo que cobra ou que tem reputação atrelada — Hunter.io por verificação, AWS SES por envio.
-   Um script encontra `POST /auth/register` numa tarde, e o prejuízo é conta e reputação.
-2. **Não sair do ar.** O pool do Hikari é de **8 conexões** num **processo único, sem cluster nem
-   réplica**. O teto de concorrência real é 8, não importa quantas virtual threads existam. Derrubar
-   a API não exige volume de ataque; exige algumas dezenas de requisições concorrentes nas leituras
-   mais pesadas.
+1. **Segurança financeira e de reputação.** Endpoints públicos disparam chamada a serviço externo que
+   cobra ou que tem reputação atrelada — Hunter.io por verificação, AWS SES por envio. Um script
+   encontra o cadastro numa tarde, e o prejuízo é conta e reputação.
+2. **Proteger o pool de conexões.** O pool do Hikari é pequeno e o processo é único, sem cluster nem
+   réplica. O teto de concorrência real é o tamanho do pool, não importa quantas virtual threads
+   existam. O limiter existe para manter o pool e o Postgres fora do estrago.
 
-O dano do abuso de e-mail **não é o custo** (US$ 0,10/mil no SES). É a taxa de *bounce* e *complaint*
-da conta SES, que quando estoura derruba **todo** e-mail transacional do produto — inclusive a
-ativação de conta de usuários legítimos.
+O dano do abuso de e-mail **não é o custo**. É a reputação da conta SES: quando ela se degrada, cai
+**todo** e-mail transacional do produto — inclusive a ativação de conta de usuários legítimos.
 
 ---
 
@@ -136,76 +149,56 @@ por isso vai para o banco.
 
 ---
 
-## 6. Os limites, por tier
+## 6. Os tiers de limite
 
 Todos calibrados para um app de finanças pessoais de uso normal. A régua é *"um usuário legítimo
 nunca encosta nisso, nem no pior dia"* — o objetivo é **teto de dano**, não modelagem fina de tráfego.
+Os valores ficam fora deste documento; o que importa aqui é por que cada tier existe.
 
 ### Tier 0 — custo externo e reputação
 
-Limitar só por IP aqui não resolve: um atacante com IPs rotativos bombardeia *um* endereço. Por isso
-a chave é dupla.
-
-| Endpoint | Por IP | Por destinatário | Disjuntor global |
-| --- | --- | --- | --- |
-| `POST /auth/register` | 5/h · 20/dia | 3/dia por e-mail | 200/h · 1000/dia |
-| `POST /auth/resend-activation-email` | 5/h | 3/h · 10/dia | 100/h · 500/dia |
-| `POST /login/password-recovery/request` | 5/h | 3/h · 10/dia | 100/h · 500/dia |
-| `POST /auth/send-cancel-account-email` (exige sessão) | — | 3/h · 5/dia por usuário | — |
-
-Teto de custo do Hunter.io: **100 verificações/dia, global**. Ao estourar, a verificação é *pulada* e
-o cadastro segue — reaproveitando o caminho de falha aberta que já existia.
+Cadastro, reenvio de ativação, pedido de recuperação de senha e envio do e-mail de cancelamento: todos
+disparam e-mail ou verificação paga. Limitar só por IP aqui não resolve — um atacante com IPs
+rotativos bombardeia *um* endereço. Por isso a chave é dupla: **IP e destinatário**. Há ainda um teto
+de custo para a verificação do Hunter.io: ao estourar, a verificação é *pulada* e o cadastro segue,
+reaproveitando o caminho de falha aberta que já existia.
 
 **O teto global é disjuntor, não limite de taxa.** A distinção decide o número. Limite de taxa é
-rotina: quem esbarra tenta depois. Disjuntor é evento: se disparar, alguma coisa está errada. O
-trabalho que só ele faz é o **ataque distribuído de lista** — muitos IPs, muitos destinatários *reais*
-distintos, cada um dentro dos dois outros limites. É o que de fato mata a reputação SES, e nenhuma
-das outras duas chaves enxerga.
+rotina: quem esbarra tenta depois. Disjuntor é evento: se disparar, alguma coisa está errada. Ele
+cobre o que nem a chave por IP nem a por destinatário enxergam sozinhas, e por isso é calibrado como
+um múltiplo absurdo do melhor dia possível do produto — calibrar na altura do pico orgânico
+quebraria justamente o melhor dia.
 
-Por isso a régua é "múltiplo absurdo do melhor dia possível": 1000 cadastros/dia é ~10× um lançamento
-bem-sucedido no Product Hunt. Calibrar disjuntor na altura do pico orgânico é o pior dos dois mundos —
-não protege mais e quebra justamente o melhor dia do produto.
-
-**Os tetos globais moram em variável de ambiente da VM**, não no jar. Um disjuntor que só se ajusta
-via ciclo de release é um disjuntor que vai ser desligado às pressas.
+**Os tetos globais não moram no jar.** São variáveis do ambiente de produção (no GitHub), ajustáveis
+com um deploy manual, sem ciclo de release. Um disjuntor que só se ajusta via release é um disjuntor
+que vai ser desligado às pressas.
 
 ### Tier 1 — brute force e enumeração
 
-| Endpoint | Limite |
-| --- | --- |
-| `POST /auth/login` | 10/min e 60/15min por IP · 10 **falhas**/15min por conta |
-| `POST /auth/google` | 10/min por IP |
-| `POST /login/password-recovery/validate` · `/confirm` · `/cancel-user` | 20/15min por IP |
-| `GET /login/activate-account/{userId}/{token}` | 30/15min por IP |
-| `GET /auth/timezone` | **isento** |
+Login, login com Google, renovação de sessão, os passos da recuperação de senha, a ativação e o
+descadastro de e-mail. Três decisões de desenho:
 
-Três decisões dentro dessa tabela:
-
-- **O limite por conta não bloqueia.** Estourar as 10 falhas de uma conta não impede o login dela —
-  isso seria um vetor de DoS contra o usuário, acionável por qualquer um de fora. A consequência é
-  degradação: atraso fixo de 2 s, aplicado **fora** da transação (dormir dentro dela seguraria uma
-  das 8 conexões).
+- **O limite por conta não bloqueia.** Estourar as falhas de uma conta não impede o login dela — isso
+  seria um vetor de DoS contra o usuário, acionável por qualquer um de fora. A consequência é
+  degradação: um atraso aplicado **fora** da transação (dormir dentro dela seguraria uma conexão do
+  pool).
 - **A ativação é generosa de propósito.** Scanner corporativo de link de e-mail (Outlook Safe Links,
   antivírus) faz prefetch; limite apertado transformaria o produto em quebrado para o usuário de
   empresa.
-- **`GET /auth/timezone` é isento** porque é o alvo do smoke test do deploy (30 tentativas a cada 2 s
-  a partir do runner). Limitar esse endpoint é limitar o próprio deploy.
+- **O smoke test do deploy tem tratamento próprio**, para que o limite nunca barre o próprio deploy.
 
 ### Tier 2 — custo local, por usuário
 
-| Grupo | Limite | Por quê |
-| --- | --- | --- |
-| Upload (3 endpoints) | 20/min · 200/h | 4 MB por requisição passando por Thumbnailator — o mais caro em CPU |
-| Download (3 endpoints) | 60/min | Caro em banda da VM: a API serve os bytes, a CDN não alcança conteúdo de usuário |
-| Leitura pesada (`/home/**`, `/reports/**`) | 60/min | Onde uma consulta agregada segura uma das 8 conexões por mais tempo |
-
-O dashboard dispara 6 requisições de uma vez, então 60/min equivale a 10 cargas de home por minuto —
-muito acima de qualquer uso humano.
+Upload (o mais caro em CPU, por passar por redimensionamento de imagem), download (caro em banda da
+VM: a API serve os bytes, a CDN não alcança conteúdo de usuário) e leitura pesada (`/home/**`,
+`/reports/**`, onde uma consulta agregada segura uma conexão do pool por mais tempo). O dashboard
+dispara 6 requisições de uma vez, então o limite de leitura foi pensado muito acima de qualquer uso
+humano.
 
 ### Tier 3 — o resto autenticado
 
-**300/min por usuário.** Não é defesa contra ataque (quem tem sessão válida é identificável); é rede
-contra loop de cliente — um `effect()` mal escrito, um refetch em cascata pelo event bus.
+Um limite geral por usuário. Não é defesa contra ataque (quem tem sessão válida é identificável); é
+rede contra loop de cliente — um `effect()` mal escrito, um refetch em cascata pelo event bus.
 
 ---
 
@@ -232,8 +225,8 @@ Decisões embutidas nessa tabela:
 - **Chave primária composta, sem `id` sequencial** — desvio consciente da convenção do resto do
   schema. A tabela não é agregado, é contador; ninguém vai referenciar uma linha dela por id, e um
   `BIGSERIAL` só acrescentaria um índice que nada lê.
-- **A janela é o dia-calendário**, não uma janela deslizante. "3 por dia" é legível para quem for
-  depurar um caso de suporte; "3 nas últimas 24 h" não é.
+- **A janela é o dia-calendário**, não uma janela deslizante. "N por dia" é legível para quem for
+  depurar um caso de suporte; "N nas últimas 24 h" não é.
 - **Só o limite diário mora aqui.** O de hora fica em memória — assim há uma linha por
   destinatário/propósito/**dia**, não por hora. O que se perde num restart é uma janela de hora, com
   o teto diário ainda de pé.
@@ -279,19 +272,18 @@ o peer real ao que o cliente mandou: quem envia `X-Forwarded-For: 1.2.3.4` faz a
 requisição dá um bucket novo por requisição, derrubando o Tier 1 inteiro. **A chave é o `X-Real-IP`**,
 que o nginx *sobrescreve* com `$remote_addr`.
 
-**O mapa de buckets é ilimitado por natureza.** Chaveado por IP, um atacante com IPs rotativos cria
-entradas sem teto — um rate limiter que causa OOM é pior que nenhum. Por isso o mapa é Caffeine com
-`maximumSize=50_000` e `expireAfterAccess=2h`, nunca um `ConcurrentHashMap` cru.
+**O mapa de buckets é ilimitado por natureza.** Chaveado por IP, ele cresceria sem teto — um rate
+limiter que causa OOM é pior que nenhum. Por isso o mapa é um cache Caffeine com tamanho máximo e
+expiração por acesso, nunca um `ConcurrentHashMap` cru.
 
 **Balde despejado renasce cheio** — então o cache errado apaga o limite em vez de aplicá-lo. Há três
 escopos de balde com políticas diferentes, e a divisão é de correção, não de tuning: o escopo global
-(único com janela de **dia**) não tem expiração, porque com `expireAfterAccess` de 2 h o "100/dia" do
-Hunter.io viraria "100 por período de atividade contínua", e um ataque em pulsos gastaria ~12× o teto.
+(único com janela de **dia**) não tem expiração, porque uma expiração por acesso transformaria um
+teto diário em "um teto por período de atividade contínua".
 
 **`HEAD` é servido pelo handler do `@GetMapping`.** Mesma query, mesmo trabalho, só o corpo
-descartado. Sem normalizar `HEAD` para `GET`, trocar o verbo escapa de toda regra de leitura:
-`HEAD /home/**` cairia no Tier 3 (5× o teto pretendido) e um `HEAD /login/activate-account/{id}/{hash}`
-ativaria conta sem consumir orçamento nenhum.
+descartado. Por isso `HEAD` é normalizado para `GET` antes de casar a regra: trocar o verbo não pode
+escapar do limite do endpoint.
 
 **Exceção lançada em filtro não passa pelo `@RestControllerAdvice`.** Os dois filtros serializam a
 resposta na mão, com o mesmo record de erro, para o corpo do `429` ficar idêntico por construção.
@@ -350,49 +342,17 @@ limit existe para evitar.
 
 ---
 
-## 10. O que não está coberto
+## 10. Dados do usuário
 
-**Ataque volumétrico distribuído derruba a API.** Enquanto nada estiver na frente da VM, nada no
-mecanismo descrito aqui muda isso. O que está descrito protege custo externo, reputação de e-mail,
-força bruta e o pool de 8 conexões — **não** disponibilidade sob flood. Quando o filtro decide, a
-requisição já chegou: já ocupou conexão, já consumiu banda, já custou uma thread. O trabalho do
-limiter ali é mais modesto: manter o pool e o Postgres fora do estrago, para que a volta seja imediata
-quando o tráfego parar.
+O que o Finax faz com os dados, e que vale conferir contra a Política de Privacidade do app:
 
-**Credential stuffing distribuído passa por baixo do Tier 1.** Ferramenta real roda sobre pool de
-proxy residencial (milhares de IPs, custo de poucos dólares por GB): cada IP faz duas ou três
-tentativas e sai. Não é falha de calibração — é a chave errada para a ameaça.
-
-| Camada | Contra ataque distribuído a login |
-| --- | --- |
-| nginx / filtro por IP | **Nada.** Cada IP fica abaixo do limite |
-| Falhas por conta | Detecta e atrasa; **não bloqueia, por desenho** |
-| CAPTCHA por conta suspeita | Seria aqui que o ataque para de escalar — **decidido, não implementado** |
-| Política de senha | Torna o stuffing pouco lucrativo |
-
-**CAPTCHA: decidido, desenhado, adiado.** É a única peça planejada que não foi implementada, e o
-adiamento é decisão consciente. O desenho aprovado é **condicional, nunca sempre ligado**: o widget
-só aparece quando há sinal de ataque (contador de falhas já estourado, no login; disjuntor global
-disparado, no cadastro). Em operação normal o fluxo não muda. Falha **aberta** quando o serviço de
-verificação está fora; **fechada** quando o token é inválido — para não transformar um incidente de
-terceiro em "ninguém se cadastra nem recupera senha".
-
-O ganho menos óbvio do CAPTCHA é de **disponibilidade**, não de segurança: hoje, quando um disjuntor
-global dispara, todo mundo leva `429` — no momento em que a defesa atua, ela é indistinguível do
-ataque. Trocar a consequência de *"negado"* por *"prove que é humano"* devolve o produto aos usuários
-durante o ataque, e nenhuma outra camada consegue isso, porque nenhuma distingue humano de script.
-
-**Não há notificação de bounce/complaint do SES via SNS.** O que a AWS mede é a *taxa* (>5% bounce,
->0,1% complaint), não o volume — então o disjuntor de volume é aproximação grosseira disso, e está
-assumido como tal.
-
-**Reabertura do escopo de borda:** existir mais de uma instância da API, **ou** um ataque real que o
-mecanismo não tenha contido. O caminho barato já está escolhido e não é CloudFront + WAF (que traria
-de volta o IP em header e exigiria travar o firewall na prefix list): é apontar o DNS da API para o
-proxy da Cloudflare no plano gratuito. Uma tarde de trabalho, não um projeto.
-
-**Próximos passos identificados**, na ordem: 2FA ou checagem da senha contra vazamentos conhecidos
-(HIBP por *k*-anonymity — grátis, sem chave, sem terceiro no navegador, sem atrito), tratamento de
-bounce/complaint via SNS, e os dois primeiros alertas de verdade do produto — disjuntor global
-disparado e taxa global de falhas de login acima do normal. Nenhum dos dois é métrica de
-infraestrutura; os dois significam "alguém está atacando agora".
+- **Transporte e senha**: toda a comunicação usa HTTPS, e a senha é guardada apenas
+  como hash (bcrypt). O Finax não pede a senha do banco do usuário.
+- **Quem separa os usuários é o banco**, por RLS (§3).
+- **Exclusão**: ao cancelar a conta, os dados saem do sistema na hora, incluindo os arquivos no S3, e
+  das cópias de segurança em até 10 dias.
+- **Logs sem dado pessoal**: o log de requisição grava o id do usuário, não o e-mail; o IP do rate
+  limit vive só em memória; o destinatário na quota de e-mail entra como hash.
+- **Análise de produto**: o PostHog recebe só eventos explícitos, identificados pelo id numérico, sem
+  gravação de sessão e sem query string nem hash das URLs.
+- **Hospedagem**: servidores na Oracle Cloud; anexos e backups na AWS.
